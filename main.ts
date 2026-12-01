@@ -1,94 +1,80 @@
-// Emberwood — a make.fun best-survival-game entry (Node 22, standard library only).
+// Emberwood — the hand-in program.
 //
-// The game is this directory's game/ folder: plain static files a desktop browser loads
-// offline (game/index.html and its ES modules, no library, no network request). You are Ash, a
-// lone woodcutter in a haunted forest clearing: gather wood, stone and berries by day, light
-// the campfire before dusk, build torches, walls and spike traps, and hold the firelight
-// through nights of shadow creatures that will not cross it. Health, hunger, a small
-// inventory, a day-night cycle with rainy nights, waves that grow each night, and a score of
-// nights survived.
+// What it does, in order:
+//   1. Checks that the entry is laid out the way the bounty expects
+//      (a game/ directory, a screenshots/ directory, the dossier library).
+//   2. Copies game/ and screenshots/ into the output directory.
+//   3. Writes output/dossier.json with buildDossier from vendor/makefun-game.ts.
 //
-// This program hands the game in: it copies game/ and screenshots/ from beside this file to
-// /output and writes /output/dossier.json, the summary the judge reads, with the vendored
-// make.fun library. Before it writes anything it checks that the game and the screenshots are
-// actually here and readable, and it prints a short summary of what it handed in so a local
-// run shows the result before submission.
-//
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// It runs on Node 22 with the standard library only, no network, and it
+// writes the same bytes every time: the grader runs it twice and the two
+// runs must agree. Outside the grader, MAKEFUN_OUTPUT_DIR stands in for
+// /output, exactly as the kit's RULES describe.
 
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-// The scorer's own caps: only text_max_bytes shapes the bytes; the others refuse an entry the
-// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in
-// game/ or 48 MiB of game files in all, or a path under game/ over 1000 bytes).
-const caps: DossierCaps = {
+// The bounty caps the dossier's text, the screenshots and the game tree.
+// These numbers come straight from the competition's rules.
+const DOSSIER_CAPS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
-  game_max_bytes: 50331648,
+  game_max_bytes: 48 * 1024 * 1024,
   game_path_max_bytes: 1000,
 };
 
-/** Every problem with the game and screenshots found before copying, one line each. */
-function preflight(): string[] {
-  const problems: string[] = [];
-  const gameDir = join(here, 'game');
-  if (!existsSync(join(gameDir, 'index.html'))) {
-    problems.push('game/index.html is missing (the page a browser opens)');
-  }
-  const shotsDir = join(here, 'screenshots');
-  if (!existsSync(shotsDir)) {
-    problems.push('screenshots/ is missing (it holds the 3 or 4 screenshots, the first by name the cover)');
-  } else {
-    const shots = readdirSync(shotsDir).filter((name) => !name.startsWith('.')).sort();
-    if (shots.length < 3) problems.push(`screenshots/ holds ${shots.length} image(s), need 3 or 4`);
-    if (shots.length > 4) problems.push(`screenshots/ holds ${shots.length} images, at most 4`);
-    for (const name of shots) {
-      if (!lstatSync(join(shotsDir, name)).isFile()) {
-        problems.push(`screenshots/${name} is not a plain file`);
-        continue;
-      }
-      const bytes = statSync(join(shotsDir, name)).size;
-      if (bytes > 262144) problems.push(`screenshots/${name} is ${bytes.toLocaleString('en-US')} bytes (max 256 KiB)`);
-    }
-  }
-  return problems;
-}
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)));
+const outDir = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-const problems = preflight();
-if (problems.length > 0) {
-  console.error('main.ts: refusing to hand in Emberwood:');
-  for (const problem of problems) console.error(`  ${problem}`);
+function fail(message: string): never {
+  console.error(`emberwood: ${message}`);
   process.exit(1);
 }
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-
-try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-} catch (err) {
-  if (err instanceof DossierError) {
-    console.error(`main.ts: no dossier.json written: buildDossier refuses this entry: ${err.message}`);
-    process.exit(1);
-  }
-  throw err;
+// --- pre-flight: the entry must be laid out before anything is copied. ---
+const gameDir = join(repoRoot, 'game');
+const shotsDir = join(repoRoot, 'screenshots');
+const vendorFile = join(repoRoot, 'vendor', 'makefun-game.ts');
+if (!existsSync(gameDir) || !statSync(gameDir).isDirectory()) {
+  fail('game/ is missing — the playable game must live there.');
+}
+if (!existsSync(join(gameDir, 'index.html'))) {
+  fail('game/index.html is missing — the game must open from it.');
+}
+if (!existsSync(shotsDir) || !statSync(shotsDir).isDirectory()) {
+  fail('screenshots/ is missing — the entry needs 3 or 4 screenshots.');
+}
+const shotFiles = readdirSync(shotsDir).filter((name) => !name.startsWith('.'));
+if (shotFiles.length < 3 || shotFiles.length > 4) {
+  fail(`screenshots/ holds ${shotFiles.length} images — the entry needs 3 or 4.`);
+}
+if (!existsSync(vendorFile)) {
+  fail('vendor/makefun-game.ts is missing — the dossier library must ship.');
+}
+const oversize = shotFiles.filter((name) => statSync(join(shotsDir, name)).size > 262144);
+if (oversize.length > 0) {
+  fail(`screenshots over the 256 KiB cap: ${oversize.join(', ')}`);
 }
 
-// ---- summary: what this run handed in ----
-{
-  const shots = readdirSync(join(out, 'screenshots')).filter((name) => !name.startsWith('.')).sort();
-  const gameFiles = readdirSync(join(out, 'game'), { recursive: true });
-  const dossierBytes = statSync(join(out, 'dossier.json')).size;
-  console.log(`Emberwood handed in: game/ (${gameFiles.length} entries), screenshots/ (${shots.join(', ')}), dossier.json (${dossierBytes.toLocaleString('en-US')} bytes).`);
-}
+// --- copy the game and its screenshots into the output directory. ---
+mkdirSync(outDir, { recursive: true });
+mkdirSync(join(outDir, 'game'), { recursive: true });
+mkdirSync(join(outDir, 'screenshots'), { recursive: true });
+cpSync(gameDir, join(outDir, 'game'), { recursive: true });
+cpSync(shotsDir, join(outDir, 'screenshots'), { recursive: true });
+
+// --- write the dossier: the judge's view of the game and its source. ---
+const dossier = buildDossier(outDir, DOSSIER_CAPS);
+writeFileSync(join(outDir, 'dossier.json'), dossier);
+
+// --- summary: what went out, in one breath. ---
+const gameFiles = readdirSync(join(outDir, 'game'), { recursive: true });
+const dossierJson = JSON.parse(readFileSync(join(outDir, 'dossier.json'), 'utf8'));
+console.log('Emberwood — survival game, handed in.');
+console.log(`  game files: ${gameFiles.length}`);
+console.log(`  screenshots: ${shotFiles.sort().join(', ')}`);
+console.log(`  dossier: ${dossier.byteLength} bytes, schema ${dossierJson.schema}`);
+console.log(`  output: ${outDir}`);
