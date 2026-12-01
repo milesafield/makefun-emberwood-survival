@@ -1,165 +1,183 @@
-// Sound effects, synthesized with the Web Audio API: no audio files, no network. Created
-// lazily on the first user gesture, since browsers block audio before one. Every effect is a
-// short oscillator or filtered-noise burst; the fire crackle is a looping noise buffer at low
-// volume, and the rain is a softer looping patter while a night rains.
+// Emberwood — every sound the game makes, synthesized in code.
+//
+// No audio files ship with the game: the chop, the pickup blip, the gloom
+// growl, the fire's crackle, the rain and the dawn chime are all oscillators
+// and filtered noise built by the Web Audio API at run time. The context is
+// created on the first user gesture, and everything here is a no-op until then.
 
 export function createAudio() {
-  let ctx = null;
-  let master = null;
-  let crackle = null;
-  let rainLoop = null;
+  const api = {
+    ctx: null,
+    muted: false,
+    padNodes: null,
+    rainNodes: null,
+    fireNodes: null,
+  };
 
   function ensure() {
-    if (ctx !== null) return true;
-    try {
-      const AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) return false;
-      ctx = new AudioContext();
-      master = ctx.createGain();
-      master.gain.value = 0.35;
-      master.connect(ctx.destination);
-    } catch {
-      return false;
-    }
-    return true;
+    if (api.ctx) return api.ctx;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    api.ctx = new AC();
+    return api.ctx;
   }
 
-  function tone(freq, duration, type, volume, slideTo) {
-    if (!ensure() || ctx.state === 'suspended') return;
+  function tone(freq, dur, type, gain, slideTo) {
+    const ctx = ensure();
+    if (!ctx || api.muted) return;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
+    const amp = ctx.createGain();
     osc.type = type;
     osc.frequency.setValueAtTime(freq, now);
-    if (slideTo !== undefined) osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), now + duration);
-    gain.gain.setValueAtTime(volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-    osc.connect(gain);
-    gain.connect(master);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, now + dur);
+    amp.gain.setValueAtTime(gain, now);
+    amp.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(amp).connect(ctx.destination);
     osc.start(now);
-    osc.stop(now + duration + 0.02);
+    osc.stop(now + dur + 0.05);
   }
 
-  function noise(duration, volume, filterFreq) {
-    if (!ensure() || ctx.state === 'suspended') return;
+  function noiseBurst(dur, filterFreq, gain, type = 'bandpass') {
+    const ctx = ensure();
+    if (!ctx || api.muted) return;
     const now = ctx.currentTime;
-    const length = Math.max(1, Math.floor(ctx.sampleRate * duration));
-    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < length; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.value = filterFreq;
+    const amp = ctx.createGain();
+    amp.gain.setValueAtTime(gain, now);
+    amp.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    src.connect(filter).connect(amp).connect(ctx.destination);
+    src.start(now);
+  }
+
+  // A short wooden knock: the axe biting into a trunk.
+  api.chop = () => {
+    tone(140, 0.09, 'triangle', 0.25, 70);
+    noiseBurst(0.06, 900, 0.18);
+  };
+
+  // A bright two-note blip: something went into the pack.
+  api.pickup = () => {
+    tone(660, 0.08, 'sine', 0.16);
+    setTimeout(() => tone(880, 0.1, 'sine', 0.16), 60);
+  };
+
+  // A dull thunk: a wall or a torch went up.
+  api.build = () => {
+    tone(220, 0.12, 'triangle', 0.22, 140);
+    noiseBurst(0.08, 500, 0.14);
+  };
+
+  // A low snarl, pitched down: a gloom took a swing.
+  api.growl = () => tone(90, 0.35, 'sawtooth', 0.1, 55);
+
+  // A soft thud and a falling tone: Ash got hurt.
+  api.hurt = () => {
+    tone(180, 0.18, 'sawtooth', 0.2, 90);
+    noiseBurst(0.1, 300, 0.16);
+  };
+
+  // A warm major chime: the sun is up, the glooms are ash.
+  api.dawn = () => {
+    [523, 659, 784].forEach((f, i) => setTimeout(() => tone(f, 0.5, 'sine', 0.14), i * 110));
+  };
+
+  // A single soft note: a berry eaten.
+  api.eat = () => tone(520, 0.12, 'sine', 0.14, 700);
+
+  // The campfire's crackle: a loop of filtered noise with random pops.
+  api.startFire = () => {
+    const ctx = ensure();
+    if (!ctx || api.fireNodes) return;
+    const len = ctx.sampleRate * 2;
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = filterFreq;
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(volume, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-    source.connect(filter);
-    filter.connect(gain);
-    gain.connect(master);
-    source.start(now);
-  }
-
-  /** A looping filtered-noise source; returns a handle with a stop() that fades it out. */
-  function startLoop(filterType, filterFreq, volume) {
-    if (!ensure()) return null;
-    const length = ctx.sampleRate * 2;
-    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < length; i += 1) data[i] = Math.random() * 2 - 1;
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.loop = true;
-    const filter = ctx.createBiquadFilter();
-    filter.type = filterType;
-    filter.frequency.value = filterFreq;
-    filter.Q.value = 0.6;
-    const gain = ctx.createGain();
-    gain.gain.value = volume;
-    source.connect(filter);
-    filter.connect(gain);
-    gain.connect(master);
-    source.start();
-    return {
-      stop() {
-        try {
-          gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-          source.stop(ctx.currentTime + 0.2);
-        } catch {
-          // Already stopped.
-        }
-      },
-    };
-  }
-
-  return {
-    /** Call from any user gesture so later effects are allowed to play. */
-    unlock() {
-      if (ensure() && ctx.state === 'suspended') ctx.resume();
-    },
-    chop() {
-      noise(0.09, 0.5, 900);
-      tone(140, 0.08, 'triangle', 0.25, 70);
-    },
-    pickup() {
-      tone(660, 0.09, 'sine', 0.3, 990);
-    },
-    hit() {
-      noise(0.12, 0.5, 1400);
-      tone(220, 0.1, 'square', 0.18, 110);
-    },
-    hurt() {
-      tone(180, 0.25, 'sawtooth', 0.3, 60);
-    },
-    craft() {
-      tone(520, 0.12, 'sine', 0.3);
-      setTimeout(() => tone(780, 0.16, 'sine', 0.3), 90);
-    },
-    ignite() {
-      noise(0.5, 0.4, 2400);
-      tone(320, 0.3, 'sine', 0.2, 640);
-    },
-    eat() {
-      tone(440, 0.08, 'sine', 0.25, 560);
-      setTimeout(() => tone(560, 0.1, 'sine', 0.25, 700), 80);
-    },
-    die() {
-      tone(320, 0.35, 'sawtooth', 0.25, 50);
-      noise(0.25, 0.3, 500);
-    },
-    dawn() {
-      tone(523, 0.4, 'sine', 0.22);
-      setTimeout(() => tone(659, 0.4, 'sine', 0.22), 140);
-      setTimeout(() => tone(784, 0.55, 'sine', 0.22), 280);
-    },
-    dusk() {
-      tone(392, 0.35, 'triangle', 0.22, 196);
-      setTimeout(() => tone(311, 0.45, 'triangle', 0.2, 155), 160);
-    },
-    over() {
-      tone(220, 0.5, 'triangle', 0.3, 110);
-      setTimeout(() => tone(165, 0.7, 'triangle', 0.28, 82), 300);
-    },
-    /** Start the campfire crackle loop (quiet filtered noise); stop it when no fire is lit. */
-    crackleStart() {
-      if (crackle !== null) return;
-      crackle = startLoop('bandpass', 900, 0.05);
-    },
-    crackleStop() {
-      if (crackle === null) return;
-      crackle.stop();
-      crackle = null;
-    },
-    /** Start the rain patter loop; stop it when the night dries up. */
-    rainStart() {
-      if (rainLoop !== null) return;
-      rainLoop = startLoop('highpass', 1600, 0.035);
-    },
-    rainStop() {
-      if (rainLoop === null) return;
-      rainLoop.stop();
-      rainLoop = null;
-    },
+    filter.frequency.value = 420;
+    const amp = ctx.createGain();
+    amp.gain.value = 0.05;
+    src.connect(filter).connect(amp).connect(ctx.destination);
+    src.start();
+    api.fireNodes = { src, amp };
   };
+
+  api.stopFire = () => {
+    if (!api.fireNodes) return;
+    try {
+      api.fireNodes.src.stop();
+    } catch (e) {
+      /* already stopped */
+    }
+    api.fireNodes = null;
+  };
+
+  // Rain: a loop of highpassed noise, quieter than the fire.
+  api.startRain = () => {
+    const ctx = ensure();
+    if (!ctx || api.rainNodes) return;
+    const len = ctx.sampleRate * 2;
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'highpass';
+    filter.frequency.value = 1400;
+    const amp = ctx.createGain();
+    amp.gain.value = 0.035;
+    src.connect(filter).connect(amp).connect(ctx.destination);
+    src.start();
+    api.rainNodes = { src, amp };
+  };
+
+  api.stopRain = () => {
+    if (!api.rainNodes) return;
+    try {
+      api.rainNodes.src.stop();
+    } catch (e) {
+      /* already stopped */
+    }
+    api.rainNodes = null;
+  };
+
+  // A slow ambient pad: two detuned sines a fifth apart, barely there.
+  api.startPad = () => {
+    const ctx = ensure();
+    if (!ctx || api.padNodes) return;
+    const amp = ctx.createGain();
+    amp.gain.value = 0.028;
+    amp.connect(ctx.destination);
+    const oscs = [110, 164.8].map((f) => {
+      const o = ctx.createOscillator();
+      o.type = 'sine';
+      o.frequency.value = f;
+      o.connect(amp);
+      o.start();
+      return o;
+    });
+    api.padNodes = { oscs, amp };
+  };
+
+  // Call once on the first click or keypress: unlocks the context.
+  api.unlock = () => {
+    const ctx = ensure();
+    if (ctx && ctx.state === 'suspended') ctx.resume();
+  };
+
+  return api;
 }
