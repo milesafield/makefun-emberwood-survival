@@ -1,132 +1,163 @@
-// The player: moving, swinging the axe, gathering from trees, rocks and bushes, eating
-// berries, and taking hits. Gathering and fighting share one swing: the axe hits whatever is
-// in its arc in front of the player — a resource node or a gloom.
+// Emberwood — Ash, the woodcutter: moving, swinging, eating, building.
+//
+// Ash is the only thing the player directly controls, so this file is the
+// contract between the keys and the world: it moves, it gets hungry, it gets
+// hurt, it gathers what it swings at and it spends what it gathered on things
+// that keep it alive through the night. Nothing here touches the canvas.
 
-import { BERRY, PLAYER, WORLD } from './config.js';
+import { PLAYER, BUILD, DAY, GATHER, WORLD, FIRE } from './config.js';
+import { nearestNode, harvest, NODE_RADIUS } from './world.js';
 
-/** Wrap an angle difference into [-PI, PI]. */
-function angleDiff(a, b) {
-  let diff = a - b;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  return diff;
-}
-
-/** The nearest resource node inside the axe's arc, or null. */
-function nodeInArc(state, ax, ay) {
-  const player = state.player;
-  const range = PLAYER.swingRange + 14;
-  const aim = Math.atan2(ay - player.y, ax - player.x);
-  let best = null;
-  let bestDist = Infinity;
-  const consider = (node, kind) => {
-    if (!node.alive) return;
-    const dx = node.x - player.x;
-    const dy = node.y - player.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist > range) return;
-    if (Math.abs(angleDiff(Math.atan2(dy, dx), aim)) > PLAYER.swingArc) return;
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = { node, kind };
-    }
+export function createPlayer(spawn) {
+  return {
+    x: spawn.x,
+    y: spawn.y,
+    vx: 0,
+    vy: 0,
+    // Where Ash is looking: the mouse, or the last direction walked.
+    aim: -Math.PI / 2,
+    hp: PLAYER.maxHp,
+    hunger: PLAYER.maxHunger,
+    wood: 0,
+    stone: 0,
+    berries: 0,
+    axeTimer: 0,
+    hurtTimer: 0,
+    swingTimer: 0,
+    selected: 'torch',
+    hasTorch: false,
+    // How far Ash's own little light reaches (a torch stretches it).
+    lightRadius: 130,
+    dead: false,
   };
-  for (const tree of state.trees) consider(tree, 'tree');
-  for (const rock of state.rocks) consider(rock, 'rock');
-  for (const bush of state.bushes) consider(bush, 'bush');
-  return best;
 }
 
-/** The nearest gloom inside the axe's arc, or null. */
-function enemyInArc(state, ax, ay) {
-  const player = state.player;
-  const range = PLAYER.swingRange + 10;
-  const aim = Math.atan2(ay - player.y, ax - player.x);
-  let best = null;
-  let bestDist = Infinity;
-  for (const enemy of state.enemies) {
-    if (enemy.dead) continue;
-    const dx = enemy.x - player.x;
-    const dy = enemy.y - player.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist > range + enemy.radius) continue;
-    if (Math.abs(angleDiff(Math.atan2(dy, dx), aim)) > PLAYER.swingArc) continue;
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = enemy;
+// Keys held down, as a set of names like 'up', 'left', 'axe'.
+export function updatePlayer(player, keys, dt, world, isDay, raining) {
+  if (player.dead) return;
+
+  // --- movement: walk where the keys point, pushed out of trunks and boulders.
+  let mx = 0;
+  let my = 0;
+  if (keys.has('left')) mx -= 1;
+  if (keys.has('right')) mx += 1;
+  if (keys.has('up')) my -= 1;
+  if (keys.has('down')) my += 1;
+  if (mx !== 0 || my !== 0) {
+    const len = Math.hypot(mx, my);
+    mx /= len;
+    my /= len;
+    player.aim = Math.atan2(my, mx);
+  }
+  player.x += mx * PLAYER.speed * dt;
+  player.y += my * PLAYER.speed * dt;
+  player.x = Math.max(PLAYER.radius, Math.min(WORLD.width - PLAYER.radius, player.x));
+  player.y = Math.max(PLAYER.radius, Math.min(WORLD.height - PLAYER.radius, player.y));
+  for (const node of world.nodes) {
+    if (node.hitsLeft <= 0) continue;
+    const dx = player.x - node.x;
+    const dy = player.y - node.y;
+    const min = NODE_RADIUS[node.kind] + PLAYER.radius - 4;
+    const d = Math.hypot(dx, dy);
+    if (d > 0 && d < min) {
+      player.x = node.x + (dx / d) * min;
+      player.y = node.y + (dy / d) * min;
     }
   }
-  return best;
-}
 
-/** Move the player, clamped to the world and pushed out of solid things. */
-export function movePlayer(state, mx, my, dt) {
-  const player = state.player;
-  player.x = Math.max(24, Math.min(WORLD.width - 24, player.x + mx * PLAYER.speed * dt));
-  player.y = Math.max(24, Math.min(WORLD.height - 24, player.y + my * PLAYER.speed * dt));
-  player.moving = mx !== 0 || my !== 0;
-  if (mx !== 0) player.facing = mx > 0 ? 1 : -1;
+  // --- hunger and health: the belly empties on a clock; the body follows.
+  player.hunger = Math.max(0, player.hunger - (PLAYER.maxHunger / DAY.hungerSpan) * dt);
+  if (player.hunger <= 0) {
+    player.hp = Math.max(0, player.hp - PLAYER.starveDrain * dt);
+  } else if (isDay && player.hunger > 50) {
+    player.hp = Math.min(PLAYER.maxHp, player.hp + PLAYER.dayRegen * dt);
+  }
+  if (player.hp <= 0) player.dead = true;
 
-  // Solid circles: walls, campfires, trees, rocks. The player slides around them.
-  const solids = [];
-  for (const wall of state.walls) solids.push([wall.x, wall.y, 30]);
-  for (const fire of state.fires) solids.push([fire.x, fire.y, 34]);
-  for (const tree of state.trees) if (tree.alive) solids.push([tree.x, tree.y, 20]);
-  for (const rock of state.rocks) if (rock.alive) solids.push([rock.x, rock.y, 22]);
-  for (const [ox, oy, r] of solids) {
-    const dx = player.x - ox;
-    const dy = player.y - oy;
-    const dist = Math.hypot(dx, dy);
-    const min = r + PLAYER.radius - 2;
-    if (dist > 0 && dist < min) {
-      player.x = ox + (dx / dist) * min;
-      player.y = oy + (dy / dist) * min;
-    }
+  // --- timers tick down.
+  player.axeTimer = Math.max(0, player.axeTimer - dt);
+  player.hurtTimer = Math.max(0, player.hurtTimer - dt);
+  player.swingTimer = Math.max(0, player.swingTimer - dt);
+
+  // --- the fire pit drinks while it burns; rain makes it thirstier.
+  const pit = world.pit;
+  if (pit.lit) {
+    const drain = FIRE.burnPerSecond * (raining ? FIRE.rainMultiplier : 1) * dt;
+    pit.fuel = Math.max(0, pit.fuel - drain);
+    if (pit.fuel <= 0) pit.lit = false;
   }
 }
 
-/** Swing the axe at the aim point. Returns what the swing hit, for particles and sound. */
-export function swingAxe(state, ax, ay) {
-  const player = state.player;
-  if (player.swingT > 0) return null;
-  player.swingT = PLAYER.swingCooldown;
-  player.swingAim = Math.atan2(ay - player.y, ax - player.x);
-  player.swingAnim = 0.22;
-
-  const foe = enemyInArc(state, ax, ay);
-  if (foe !== null) {
-    const kx = Math.cos(player.swingAim) * PLAYER.knockback * 0.06;
-    const ky = Math.sin(player.swingAim) * PLAYER.knockback * 0.06;
-    return { type: 'enemy', enemy: foe, kx, ky, x: foe.x, y: foe.y };
+// One swing of the axe. Returns a small report of what happened, for the
+// sound effects and the floating messages to read.
+export function swingAxe(player, world) {
+  if (player.dead || player.axeTimer > 0) return { swung: false };
+  player.axeTimer = PLAYER.axeCooldown;
+  player.swingTimer = 0.22;
+  const ax = player.x + Math.cos(player.aim) * GATHER.reach * 0.6;
+  const ay = player.y + Math.sin(player.aim) * GATHER.reach * 0.6;
+  const node = nearestNode(world, ax, ay, GATHER.reach);
+  if (!node) return { swung: true, hit: false };
+  const got = harvest(node);
+  if (got) {
+    player[got.resource] += got.amount;
+    return { swung: true, hit: true, node, got };
   }
-  const hit = nodeInArc(state, ax, ay);
-  if (hit !== null) {
-    hit.node.hits -= 1;
-    hit.node.shake = 0.18;
-    return { type: hit.kind, node: hit.node, x: hit.node.x, y: hit.node.y };
-  }
-  return { type: 'air', x: player.x + Math.cos(player.swingAim) * 50, y: player.y + Math.sin(player.swingAim) * 50 };
+  return { swung: true, hit: true, node, got: null };
 }
 
-/** Eat a berry: restore hunger and a little health. Returns false when there is none. */
-export function eatBerry(state) {
-  if (state.inv.berry < 1) return false;
-  state.inv.berry -= 1;
-  state.player.hunger = Math.min(PLAYER.hunger, state.player.hunger + BERRY.hunger);
-  state.player.hp = Math.min(PLAYER.hp, state.player.hp + BERRY.health);
+export function eatBerry(player) {
+  if (player.dead || player.berries <= 0) return false;
+  player.berries -= 1;
+  player.hunger = Math.min(PLAYER.maxHunger, player.hunger + PLAYER.berryHunger);
   return true;
 }
 
-/** Hurt the player: lose health, brief invulnerability, knockback away from the blow. */
-export function hurtPlayer(state, amount, fromX, fromY) {
-  const player = state.player;
-  if (player.invuln > 0) return false;
-  player.hp -= amount;
-  player.invuln = PLAYER.invulnerable;
-  const dx = player.x - fromX;
-  const dy = player.y - fromY;
-  const dist = Math.hypot(dx, dy) || 1;
-  player.x = Math.max(24, Math.min(WORLD.width - 24, player.x + (dx / dist) * 26));
-  player.y = Math.max(24, Math.min(WORLD.height - 24, player.y + (dy / dist) * 26));
+export function hurtPlayer(player, damage) {
+  if (player.dead || player.hurtTimer > 0) return false;
+  player.hp = Math.max(0, player.hp - damage);
+  player.hurtTimer = PLAYER.hurtCooldown;
+  if (player.hp <= 0) player.dead = true;
   return true;
+}
+
+// What a build costs, and whether Ash can afford it right now.
+export function buildCost(kind) {
+  return BUILD[kind];
+}
+
+export function canAfford(player, kind) {
+  const cost = BUILD[kind];
+  return player.wood >= cost.wood && player.stone >= cost.stone;
+}
+
+// Spend the cost and raise the building. The campfire only goes on the pit;
+// everything else goes where Ash is aiming, a short step ahead.
+export function placeBuilding(player, world, buildings, kind) {
+  if (player.dead || !canAfford(player, kind)) return null;
+  const cost = BUILD[kind];
+  if (kind === 'fire') {
+    const pit = world.pit;
+    const d = Math.hypot(player.x - pit.x, player.y - pit.y);
+    if (pit.lit || d > 150) return null;
+    player.wood -= cost.wood;
+    pit.lit = true;
+    pit.fuel = 30;
+    return { kind: 'fire', x: pit.x, y: pit.y };
+  }
+  const bx = player.x + Math.cos(player.aim) * 70;
+  const by = player.y + Math.sin(player.aim) * 70;
+  if (bx < 40 || bx > WORLD.width - 40 || by < 40 || by > WORLD.height - 40) return null;
+  for (const b of buildings) {
+    if (Math.hypot(b.x - bx, b.y - by) < 46) return null;
+  }
+  player.wood -= cost.wood;
+  player.stone -= cost.stone;
+  const made = { kind, x: bx, y: by, hp: kind === 'wall' ? 60 : kind === 'spikes' ? 40 : 30 };
+  if (kind === 'torch') {
+    player.hasTorch = true;
+    player.lightRadius = 230;
+  }
+  buildings.push(made);
+  return made;
 }
