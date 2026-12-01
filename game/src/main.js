@@ -1,231 +1,279 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The
-// game moves between four screens: title, play, paused and game over. Build selection (keys
-// 1-4) and the ghost preview live here; the world only sees the resulting place command.
+// Emberwood — the heart of the game: the loop, the keys, the clock.
 //
-// ?seed=N fixes the world. ?shot=start|gather|night|dawn (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_BUILD, EVENT_DAWN, EVENT_EAT, EVENT_FIRE, EVENT_GATHER, EVENT_HIT, EVENT_KILL, EVENT_NIGHT, EVENT_OVER, EVENT_WALL } from './world.js';
-import { canAfford, canPlace, nearFire } from './craft.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createAudio } from './audio.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+// This file wires everything together. It owns the canvas, listens for keys
+// and the mouse, steps the world forward on a fixed clock, and decides when
+// night falls, when the glooms come, and when dawn burns them away. The rules
+// themselves live in the other files; this one only calls them in order.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+import { DAY, SCORE, nightIsRainy } from './config.js';
+import { mulberry32, hashSeed } from './rng.js';
+import { generateWorld } from './world.js';
+import { createPlayer, updatePlayer, swingAxe, eatBerry, hurtPlayer, placeBuilding } from './player.js';
+import { spawnNight, updateGlooms, dawnBurn } from './glooms.js';
+import { render, isDay } from './render.js';
+import { stageShot } from './shots.js';
+import { createAudio } from './audio.js';
 
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const seedText = params.get('seed') || 'emberwood-1';
+const shotName = params.get('shot') || null;
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const ctx = canvas.getContext('2d');
 const audio = createAudio();
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+function freshState() {
+  const world = generateWorld(seedText);
+  const player = createPlayer(world.spawn);
+  return {
+    world,
+    player,
+    buildings: [],
+    glooms: [],
+    clock: { day: 1, t: 0 },
+    weather: { raining: false },
+    score: { nights: 0, kills: 0, gathered: 0, total: 0 },
+    status: 'title',
+    hint: '',
+    elapsed: 0,
+    nightSpawned: false,
+  };
+}
+
+const state = freshState();
+const rng = mulberry32(hashSeed(`${seedText}-play`));
+
+if (shotName) {
+  stageShot(state, shotName);
+} else {
+  state.status = 'title';
+}
+
+function recountScore() {
+  state.score.total =
+    state.score.nights * SCORE.perNight +
+    state.score.kills * SCORE.perKill +
+    state.score.gathered * SCORE.perGather;
+}
+
+// --- input ---------------------------------------------------------------
+
+const keys = new Set();
+const KEYMAP = {
+  KeyW: 'up', ArrowUp: 'up',
+  KeyS: 'down', ArrowDown: 'down',
+  KeyA: 'left', ArrowLeft: 'left',
+  KeyD: 'right', ArrowRight: 'right',
+  Space: 'axe',
+};
+
+let mouseX = 640;
+let mouseY = 360;
+let mouseDown = false;
+
+window.addEventListener('keydown', (e) => {
+  audio.unlock();
+  if (e.code === 'Space') e.preventDefault();
+  const mapped = KEYMAP[e.code];
+  if (mapped) keys.add(mapped);
+  if (e.code === 'KeyE') tryGatherOrLight();
+  if (e.code === 'KeyQ') {
+    if (eatBerry(state.player)) audio.eat();
+  }
+  if (e.code === 'KeyB') tryBuild();
+  if (e.code === 'Digit1') state.player.selected = 'torch';
+  if (e.code === 'Digit2') state.player.selected = 'wall';
+  if (e.code === 'Digit3') state.player.selected = 'spikes';
+  if (e.code === 'Digit4') state.player.selected = 'fire';
+  if (e.code === 'KeyP' || e.code === 'Escape') {
+    if (state.status === 'playing') state.status = 'paused';
+    else if (state.status === 'paused') state.status = 'playing';
+  }
+  if (e.code === 'KeyR' && state.status === 'over') restart();
+  if (e.code === 'KeyM') audio.muted = !audio.muted;
+});
+
+window.addEventListener('keyup', (e) => {
+  const mapped = KEYMAP[e.code];
+  if (mapped) keys.delete(mapped);
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  mouseX = e.clientX - rect.left;
+  mouseY = e.clientY - rect.top;
+});
+
+canvas.addEventListener('mousedown', (e) => {
+  audio.unlock();
+  if (e.button !== 0) return;
+  if (state.status === 'title') {
+    state.status = 'playing';
+    audio.startPad();
+    return;
+  }
+  if (state.status === 'over') return;
+  mouseDown = true;
+  keys.add('axe');
+});
+
+window.addEventListener('mouseup', () => {
+  mouseDown = false;
+  keys.delete('axe');
+});
+
+function aimFromMouse() {
+  // The mouse aims on screen; the player stands at the screen's center-ish,
+  // so aim from the player's screen position toward the cursor.
+  const px = 640;
+  const py = 360;
+  state.player.aim = Math.atan2(mouseY - py, mouseX - px);
+}
+
+function tryGatherOrLight() {
+  if (state.status !== 'playing') return;
+  const pit = state.world.pit;
+  const d = Math.hypot(state.player.x - pit.x, state.player.y - pit.y);
+  if (!pit.lit && d < 150 && state.player.wood >= 5) {
+    state.player.wood -= 5;
+    pit.lit = true;
+    pit.fuel = 30;
+    audio.startFire();
+    state.hint = 'The fire is lit — its light holds the dark';
+    return;
+  }
+  doSwing();
+}
+
+function doSwing() {
+  if (state.status !== 'playing') return;
+  const report = swingAxe(state.player, state.world);
+  if (!report.swung) return;
+  if (report.hit) {
+    audio.chop();
+    if (report.got) {
+      audio.pickup();
+      state.score.gathered += 1;
+      recountScore();
+      state.hint = report.got.spent
+        ? `That ${report.node.kind} is spent — move on`
+        : `+${report.got.amount} ${report.got.resource}`;
+    }
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+function tryBuild() {
+  if (state.status !== 'playing') return;
+  const made = placeBuilding(state.player, state.world, state.buildings, state.player.selected);
+  if (made) {
+    audio.build();
+    if (made.kind === 'fire') audio.startFire();
+    state.hint = `Raised a ${made.kind}`;
+  } else {
+    state.hint = 'Not enough wood and stone — or no room here';
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, { selectedBuild: null, mouseWorld: null, canAfford: () => true, canPlaceHere: true, hint: '' }, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
+function restart() {
+  const next = freshState();
+  Object.assign(state, next);
+  state.status = 'playing';
+  audio.startPad();
 }
 
-function runGame() {
-  const input = createInput(canvas, (x, y) => renderer.toWorld(x, y));
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let selectedBuild = null;
-  let accumulator = 0;
-  let last = performance.now();
+// --- the clock: day into night, night into dawn ---------------------------
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+function stepClock(dt) {
+  const before = state.clock.t;
+  state.clock.t += dt;
+  if (state.clock.t >= DAY.length) {
+    state.clock.t -= DAY.length;
+    state.clock.day += 1;
+    state.nightSpawned = false;
+    state.weather.raining = false;
   }
-
-  function startGame() {
-    audio.unlock();
-    world.reset();
-    selectedBuild = null;
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. Gather wood and stone, light the campfire before nightfall.');
+  // Nightfall: the glooms come out of the treeline.
+  if (!state.nightSpawned && before < DAY.daylight && state.clock.t >= DAY.daylight) {
+    state.nightSpawned = true;
+    const night = state.clock.day;
+    state.weather.raining = nightIsRainy(night, rng());
+    if (state.weather.raining) audio.startRain();
+    else audio.stopRain();
+    const pack = spawnNight(night, rng);
+    for (const g of pack) state.glooms.push(g);
+    state.hint = `Night ${night} — ${pack.length} glooms in the dark`;
+    audio.growl();
   }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    audio.over();
-    audio.crackleStop();
-    audio.rainStop();
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`The forest claims you. You survived ${world.state.night} nights. Score ${world.state.score}. Best ${best}.`);
+  // Dawn: the sun burns every gloom where it stands, and the night counts
+  // as survived whether any were left standing or the fire finished them.
+  if (before >= DAY.daylight && state.clock.t < DAY.daylight) {
+    const dead = dawnBurn(state.glooms);
+    state.score.kills += dead.length;
+    state.score.nights += 1;
+    recountScore();
+    audio.dawn();
+    audio.stopRain();
+    state.weather.raining = false;
+    state.hint =
+      dead.length > 0
+        ? `Dawn — ${dead.length} glooms burned away. Night ${state.score.nights} survived.`
+        : `Dawn — night ${state.score.nights} survived. Gather while the sun is up.`;
   }
+}
 
-  function hintFor() {
-    const state = world.state;
-    const fire = nearFire(state);
-    if (fire !== null && !fire.lit && state.inv.wood >= 3) return 'E — Light the campfire (3 wood)';
-    if (fire !== null && !fire.lit) return 'Gather 3 wood, then light the campfire (E)';
-    if (fire !== null && fire.lit) return 'E — Add wood to the fire';
-    if (selectedBuild !== null) return 'Click to place — Esc to cancel';
-    if (state.inv.berry > 0 && state.player.hunger < 55) return 'Q — Eat a berry';
-    if (state.phase === 'night') return 'Stay in the firelight — the Glooms will not cross it';
-    if (state.phase === 'dusk') return 'Night is coming — get to the fire!';
-    return 'Chop trees, mine stone, pick berries — 1-4 to build';
+// --- one step of the world -------------------------------------------------
+
+function step(dt) {
+  if (state.status !== 'playing') return;
+  state.elapsed += dt;
+  aimFromMouse();
+  if (keys.has('axe')) doSwing();
+  updatePlayer(state.player, keys, dt, state.world, isDay(state.clock.t), state.weather.raining);
+  const report = updateGlooms(state.glooms, state.player, state.buildings, state.world, dt, state.world.pit.lit);
+  for (const dead of report.died) {
+    state.score.kills += 1;
+    recountScore();
   }
-
-  function handleEvents(events) {
-    if (events & EVENT_HIT) {
-      audio.hurt();
-      announce('Hit! Get to the firelight.');
-    }
-    if (events & EVENT_GATHER) audio.pickup();
-    if (events & EVENT_KILL) audio.die();
-    if (events & EVENT_EAT) audio.eat();
-    if (events & EVENT_BUILD) audio.craft();
-    if (events & EVENT_FIRE) audio.ignite();
-    if (events & EVENT_DAWN) audio.dawn();
-    if (events & EVENT_NIGHT) audio.dusk();
-    if (events & EVENT_WALL) audio.hit();
-    if (events & EVENT_OVER) endGame();
-  }
-
-  function step(actions) {
-    const state = world.state;
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, { moveX: 0, moveY: 0, aimX: 0, aimY: 0, swing: false, interact: false, eat: false, place: false, placeX: 0, placeY: 0, selectedBuild: null }, true);
-      return;
-    }
-    const frame = input.takeFrame();
-    const move = input.move();
-    const aim = input.aim(state.player);
-    // Blueprint keys toggle the selection; Escape (pause) also clears it.
-    if (frame.build !== null) {
-      selectedBuild = selectedBuild === frame.build ? null : frame.build;
-    }
-    // A click with a blueprint selected places it; otherwise it swings the axe. Space (the
-    // confirm action) swings during play and starts or restarts on the other screens.
-    let swing = frame.swing;
-    if (actions & ACTION_CONFIRM) {
-      if (screen === SCREEN_PLAY) swing = true;
-    }
-    const worldInput = {
-      moveX: move.x,
-      moveY: move.y,
-      aimX: aim.x,
-      aimY: aim.y,
-      swing: false,
-      interact: frame.interact,
-      eat: frame.eat,
-      place: false,
-      placeX: aim.x,
-      placeY: aim.y,
-      selectedBuild,
-    };
-    if (selectedBuild !== null && swing) {
-      worldInput.place = true;
-    } else if (swing) {
-      worldInput.swing = true;
-      audio.chop();
-    }
-    const events = world.step(STEP, worldInput, false);
-    handleEvents(events);
-    // The fire crackles while any campfire burns; rain patters while a night rains.
-    const anyLit = state.fires.some((f) => f.lit);
-    if (anyLit) audio.crackleStart();
-    else audio.crackleStop();
-    if (state.rain > 0) audio.rainStart();
-    else audio.rainStop();
-  }
-
-  function handleActions(actions) {
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
-      startGame();
-      return;
-    }
-    if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      // Escape first clears a selected blueprint; a second press pauses.
-      if (selectedBuild !== null) {
-        selectedBuild = null;
-        return;
+  for (const hit of report.hits) {
+    if (hit.target === 'player') {
+      if (hurtPlayer(state.player, hit.damage)) {
+        audio.hurt();
+        audio.growl();
       }
-      screen = SCREEN_PAUSED;
-      audio.crackleStop();
-      audio.rainStop();
-      announce('Paused.');
-    } else if (actions & ACTION_PAUSE && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
     }
   }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    const actions = input.takeActions();
-    handleActions(actions);
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step(actions);
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    const state = world.state;
-    const mouse = selectedBuild !== null ? input.aim(state.player) : null;
-    renderer.draw(state, screen, {
-      selectedBuild,
-      mouseWorld: mouse,
-      canAfford: (key) => canAfford(state.inv, key),
-      canPlaceHere: mouse !== null && selectedBuild !== null ? canPlace(state, selectedBuild, mouse.x, mouse.y) : false,
-      hint: screen === SCREEN_PLAY ? hintFor() : '',
-    }, best);
+  for (const broken of report.broke) {
+    state.hint = `A ${broken.kind} broke!`;
   }
+  if (state.player.dead) {
+    state.status = 'over';
+    audio.stopFire();
+    audio.stopRain();
+    return;
+  }
+  stepClock(dt);
+  if (state.world.pit.lit) audio.startFire();
+  else audio.stopFire();
+}
 
-  // Leaving the tab pauses a running game rather than letting glooms hunt unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      audio.crackleStop();
-      audio.rainStop();
-      announce('Paused.');
-    }
-  });
+// --- the loop ---------------------------------------------------------------
 
-  announce('Emberwood. Press Space or click to begin.');
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  step(dt);
+  render(ctx, state, now);
   requestAnimationFrame(frame);
 }
+requestAnimationFrame(frame);
 
-if (shot) runShot(shot);
-else runGame();
+// A small handle for tests and screenshots: read the state, or jump the
+// clock forward. It changes nothing about how the game plays.
+window.__emberwood = {
+  state,
+  advance(seconds) {
+    for (let i = 0; i < Math.ceil(seconds * 60); i++) step(1 / 60);
+  },
+  restart,
+};
